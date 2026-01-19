@@ -1,0 +1,557 @@
+diff --git a/src/effect-builder.ts b/src/effect-builder.ts
+index 980950c731d00582f3b01730b8f6b27943c8a9d0..648b608a43f1dbefbde8383afe311e6c173a7239 100644
+--- a/src/effect-builder.ts
++++ b/src/effect-builder.ts
+@@ -8,6 +8,7 @@ import type {
+   Route,
+   Schema,
+ } from "@orpc/contract";
++import {mergeMeta, mergePrefix, mergeRoute, mergeTags, ORPCError,} from "@orpc/contract";
+ import type {
+   AnyMiddleware,
+   BuilderConfig,
+@@ -22,30 +23,12 @@ import type {
+   ProcedureHandlerOptions,
+   Router,
+ } from "@orpc/server";
+-import type { IntersectPick } from "@orpc/shared";
+-import type { ManagedRuntime } from "effect";
+-
+-import {
+-  mergeMeta,
+-  mergePrefix,
+-  mergeRoute,
+-  mergeTags,
+-  ORPCError,
+-} from "@orpc/contract";
+-import {
+-  addMiddleware,
+-  Builder,
+-  decorateMiddleware,
+-  fallbackConfig,
+-  lazy,
+-} from "@orpc/server";
+-import { Cause, Effect, Exit } from "effect";
++import {addMiddleware, Builder, decorateMiddleware, fallbackConfig, lazy,} from "@orpc/server";
++import type {IntersectPick} from "@orpc/shared";
++import {Cause, Effect, Exit, Runtime} from "effect";
+ 
+-import type {
+-  EffectErrorConstructorMap,
+-  EffectErrorMap,
+-  MergedEffectErrorMap,
+-} from "./tagged-error";
++import type {EffectErrorConstructorMap, EffectErrorMap, MergedEffectErrorMap,} from "./tagged-error";
++import {createEffectErrorConstructorMap, effectErrorMapToErrorMap, isORPCTaggedError,} from "./tagged-error";
+ import type {
+   AnyBuilderLike,
+   EffectBuilderDef,
+@@ -62,13 +45,9 @@ import type {
+   InferBuilderOutputSchema,
+ } from "./types";
+ 
+-import { enhanceEffectRouter } from "./effect-enhance-router";
+-import { EffectDecoratedProcedure } from "./effect-procedure";
+-import {
+-  createEffectErrorConstructorMap,
+-  effectErrorMapToErrorMap,
+-  isORPCTaggedError,
+-} from "./tagged-error";
++import {enhanceEffectRouter} from "./effect-enhance-router";
++import {EffectDecoratedProcedure} from "./effect-procedure";
++import {getParentFiberRefs} from "./fiber-context";
+ 
+ /**
+  * Captures the stack trace at the call site for better error reporting in spans.
+@@ -142,9 +121,9 @@ export class EffectBuilder<
+       TRuntimeError
+     >,
+   ) {
+-    const { runtime, spanConfig, effectErrorMap, ...orpcDef } = def;
++    const {runtime, spanConfig, effectErrorMap, ...orpcDef} = def;
+     this["~orpc"] = orpcDef;
+-    this["~effect"] = { runtime, spanConfig, effectErrorMap, ...orpcDef };
++    this["~effect"] = {runtime, spanConfig, effectErrorMap, ...orpcDef};
+   }
+ 
+   /**
+@@ -595,7 +574,7 @@ export class EffectBuilder<
+     TRequirementsProvided,
+     TRuntimeError
+   > {
+-    const { runtime, spanConfig } = this["~effect"];
++    const {runtime, spanConfig} = this["~effect"];
+     // Capture stack trace at definition time for default tracing
+     const defaultCaptureStackTrace = addSpanStackTrace();
+     return new EffectDecoratedProcedure({
+@@ -624,7 +603,18 @@ export class EffectBuilder<
+         const tracedEffect = Effect.withSpan(resolver(effectOpts), spanName, {
+           captureStackTrace,
+         });
+-        const exit = await runtime.runPromiseExit(tracedEffect, {
++
++        // Check for parent FiberRefs from middleware context
++        const parentFiberRefs = getParentFiberRefs();
++        
++        // If parent FiberRefs exist, apply them to inherit log annotations, spans, etc.
++        const effectToRun = parentFiberRefs
++          ? Effect.setFiberRefs(parentFiberRefs).pipe(Effect.andThen(tracedEffect))
++          : tracedEffect;
++
++        const runPromiseExit = Runtime.runPromiseExit(runtime);
++
++        const exit = await runPromiseExit(effectToRun, {
+           signal: opts.signal,
+         });
+ 
+@@ -771,7 +761,7 @@ export class EffectBuilder<
+  * ```
+  */
+ export function makeEffectORPC<TRequirementsProvided, TRuntimeError>(
+-  runtime: ManagedRuntime.ManagedRuntime<TRequirementsProvided, TRuntimeError>,
++  runtime: Runtime.Runtime<TRequirementsProvided>,
+ ): EffectBuilder<
+   Context,
+   Context,
+@@ -828,7 +818,7 @@ export function makeEffectORPC<
+   TRequirementsProvided,
+   TRuntimeError,
+ >(
+-  runtime: ManagedRuntime.ManagedRuntime<TRequirementsProvided, TRuntimeError>,
++  runtime: Runtime.Runtime<TRequirementsProvided>,
+   builder: TBuilder,
+ ): EffectBuilder<
+   InferBuilderInitialContext<TBuilder>,
+@@ -842,7 +832,7 @@ export function makeEffectORPC<
+ >;
+ 
+ export function makeEffectORPC<TRequirementsProvided, TRuntimeError>(
+-  runtime: ManagedRuntime.ManagedRuntime<TRequirementsProvided, TRuntimeError>,
++  runtime: Runtime.Runtime<TRequirementsProvided>,
+   builder?: AnyBuilderLike,
+ ): EffectBuilder<
+   any,
+diff --git a/src/effect-enhance-router.ts b/src/effect-enhance-router.ts
+index 2c0a113a6d3be8ef485584e17f435ece99877e08..2680487ca8069273000c024c17bc1a1c5228cef8 100644
+--- a/src/effect-enhance-router.ts
++++ b/src/effect-enhance-router.ts
+@@ -1,5 +1,3 @@
+-import type { ManagedRuntime } from "effect/ManagedRuntime";
+-
+ import {
+   enhanceRoute,
+   mergePrefix,
+@@ -23,6 +21,7 @@ import type { EffectErrorMapToErrorMap, EnhancedEffectRouter } from "./types";
+ 
+ import { EffectProcedure } from "./effect-procedure";
+ import { effectErrorMapToErrorMap, type EffectErrorMap } from "./tagged-error";
++import {Runtime} from "effect";
+ 
+ interface EnhanceEffectRouterOptions<
+   TEffectErrorMap extends EffectErrorMap,
+@@ -32,7 +31,7 @@ interface EnhanceEffectRouterOptions<
+   middlewares: readonly AnyMiddleware[];
+   errorMap: TEffectErrorMap;
+   dedupeLeadingMiddlewares: boolean;
+-  runtime: ManagedRuntime<TRequirementsProvided, TRuntimeError>;
++  runtime: Runtime.Runtime<TRequirementsProvided>;
+ }
+ 
+ export function enhanceEffectRouter<
+diff --git a/node_modules/effect-orpc/src/fiber-context.ts b/src/fiber-context.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..619147a25d151bc81a70b04f15c64a0f2d691580
+--- /dev/null
++++ b/src/fiber-context.ts
+@@ -0,0 +1,50 @@
++import { AsyncLocalStorage } from "node:async_hooks";
++import type { FiberRefs } from "effect";
++import { Effect } from "effect";
++
++/**
++ * AsyncLocalStorage to pass FiberRefs (log annotations, spans, etc.)
++ * from a parent fiber context to child effects running in separate fibers.
++ * 
++ * This allows effects executed via makeEffectORPC handlers to inherit
++ * the fiber context (log annotations, spans, etc.) from middleware.
++ */
++export const fiberRefsStorage = new AsyncLocalStorage<FiberRefs.FiberRefs>();
++
++/**
++ * Wraps an async operation, making the current fiber's FiberRefs available
++ * to any effect-orpc handlers that run within the callback.
++ * 
++ * This enables handlers to inherit log annotations, spans, and other
++ * fiber context from the parent fiber.
++ * 
++ * @example
++ * ```ts
++ * app.use("/*", async (c, next) => {
++ *   await Effect.gen(function* () {
++ *     yield* Effect.annotateLogsScoped({ requestId: "123" });
++ *     yield* Effect.logInfo("Request started");
++ *     
++ *     // Handlers called during next() will inherit the log annotations
++ *     yield* withFiberContext(() => next());
++ *     
++ *     yield* Effect.logInfo("Request completed");
++ *   }).pipe(Effect.scoped, runPromise);
++ * });
++ * ```
++ */
++export const withFiberContext = <T>(
++  fn: () => Promise<T>
++): Effect.Effect<T> => {
++  return Effect.flatMap(Effect.getFiberRefs, (fiberRefs) =>
++    Effect.promise(() => fiberRefsStorage.run(fiberRefs, fn))
++  );
++};
++
++/**
++ * Gets the current FiberRefs from AsyncLocalStorage if available.
++ * Used internally by effect-orpc handlers to inherit fiber context.
++ */
++export const getParentFiberRefs = (): FiberRefs.FiberRefs | undefined => {
++  return fiberRefsStorage.getStore();
++};
+diff --git a/src/index.ts b/src/index.ts
+index 55bd83ae9b948aba5958f40bcdaba1b59be58fc1..a77ee47d656e5209163caf4781a56c799986e633 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -4,6 +4,11 @@ export {
+   makeEffectORPC,
+ } from "./effect-builder";
+ export { EffectDecoratedProcedure } from "./effect-procedure";
++export {
++  fiberRefsStorage,
++  getParentFiberRefs,
++  withFiberContext,
++} from "./fiber-context";
+ export {
+   createEffectErrorConstructorMap,
+   effectErrorMapToErrorMap,
+diff --git a/src/types/index.ts b/src/types/index.ts
+index b69e9506f7721e714fdcc0360b693ce624b56411..8c8645fa9dbb92b14c9eb1c0754f39669ad62d20 100644
+--- a/src/types/index.ts
++++ b/src/types/index.ts
+@@ -1,4 +1,4 @@
+-import type { ORPCError, ORPCErrorCode } from "@orpc/client";
++import type {ORPCError, ORPCErrorCode} from "@orpc/client";
+ import type {
+   AnySchema,
+   ErrorMap,
+@@ -22,9 +22,9 @@ import type {
+   ProcedureHandlerOptions,
+   RouterBuilder,
+ } from "@orpc/server";
+-import type { Promisable } from "@orpc/shared";
+-import type { Effect, ManagedRuntime } from "effect";
+-import type { YieldWrap } from "effect/Utils";
++import type {Promisable} from "@orpc/shared";
++import {type Effect, type ManagedRuntime, Runtime} from "effect";
++import type {YieldWrap} from "effect/Utils";
+ 
+ import type {
+   EffectErrorConstructorMap,
+@@ -51,7 +51,7 @@ export interface EffectBuilderDef<
+   route: Route;
+   inputSchema?: TInputSchema;
+   outputSchema?: TOutputSchema;
+-  runtime: ManagedRuntime.ManagedRuntime<TRequirementsProvided, TRuntimeError>;
++  runtime: Runtime.Runtime<TRequirementsProvided>;
+   /**
+    * Optional span configuration for Effect tracing.
+    */
+@@ -97,7 +97,7 @@ export interface EffectProcedureDef<
+   EffectErrorMapToErrorMap<TEffectErrorMap>,
+   TMeta
+ > {
+-  runtime: ManagedRuntime.ManagedRuntime<TRequirementsProvided, TRuntimeError>;
++  runtime: Runtime.Runtime<TRequirementsProvided>;
+   effectErrorMap: TEffectErrorMap;
+ }
+ 
+@@ -152,8 +152,8 @@ export type EffectErrorMapToErrorMap<T extends EffectErrorMap> = {
+       ? K
+       : never
+     : T[K] extends {
+-          new (...args: any[]): ORPCTaggedErrorInstance<any, any, any>;
+-        }
++        new(...args: any[]): ORPCTaggedErrorInstance<any, any, any>;
++      }
+       ? T[K] extends { readonly code: infer TCode extends ORPCErrorCode }
+         ? TCode
+         : never
+@@ -161,10 +161,10 @@ export type EffectErrorMapToErrorMap<T extends EffectErrorMap> = {
+     ? T[K] extends ErrorMapItem<AnySchema>
+       ? T[K]
+       : T[K] extends {
+-            new (
+-              ...args: any[]
+-            ): ORPCTaggedErrorInstance<any, any, infer TSchema>;
+-          }
++          new(
++            ...args: any[]
++          ): ORPCTaggedErrorInstance<any, any, infer TSchema>;
++        }
+         ? ErrorMapItem<TSchema>
+         : never
+     : never;
+@@ -196,6 +196,15 @@ export type InferBuilderInitialContext<T> =
+       : T extends ProcedureBuilder<infer TInitial, any, any, any, any, any>
+         ? TInitial
+         : T extends ProcedureBuilderWithInput<
++            infer TInitial,
++            any,
++            any,
++            any,
++            any,
++            any
++          >
++          ? TInitial
++          : T extends ProcedureBuilderWithOutput<
+               infer TInitial,
+               any,
+               any,
+@@ -203,8 +212,8 @@ export type InferBuilderInitialContext<T> =
+               any,
+               any
+             >
+-          ? TInitial
+-          : T extends ProcedureBuilderWithOutput<
++            ? TInitial
++            : T extends ProcedureBuilderWithInputOutput<
+                 infer TInitial,
+                 any,
+                 any,
+@@ -212,15 +221,6 @@ export type InferBuilderInitialContext<T> =
+                 any,
+                 any
+               >
+-            ? TInitial
+-            : T extends ProcedureBuilderWithInputOutput<
+-                  infer TInitial,
+-                  any,
+-                  any,
+-                  any,
+-                  any,
+-                  any
+-                >
+               ? TInitial
+               : T extends RouterBuilder<infer TInitial, any, any, any>
+                 ? TInitial
+@@ -239,6 +239,15 @@ export type InferBuilderCurrentContext<T> =
+       : T extends ProcedureBuilder<any, infer TCurrent, any, any, any, any>
+         ? TCurrent
+         : T extends ProcedureBuilderWithInput<
++            any,
++            infer TCurrent,
++            any,
++            any,
++            any,
++            any
++          >
++          ? TCurrent
++          : T extends ProcedureBuilderWithOutput<
+               any,
+               infer TCurrent,
+               any,
+@@ -246,8 +255,8 @@ export type InferBuilderCurrentContext<T> =
+               any,
+               any
+             >
+-          ? TCurrent
+-          : T extends ProcedureBuilderWithOutput<
++            ? TCurrent
++            : T extends ProcedureBuilderWithInputOutput<
+                 any,
+                 infer TCurrent,
+                 any,
+@@ -255,15 +264,6 @@ export type InferBuilderCurrentContext<T> =
+                 any,
+                 any
+               >
+-            ? TCurrent
+-            : T extends ProcedureBuilderWithInputOutput<
+-                  any,
+-                  infer TCurrent,
+-                  any,
+-                  any,
+-                  any,
+-                  any
+-                >
+               ? TCurrent
+               : T extends RouterBuilder<any, infer TCurrent, any, any>
+                 ? TCurrent
+@@ -280,6 +280,15 @@ export type InferBuilderInputSchema<T> =
+       : T extends ProcedureBuilder<any, any, infer TInput, any, any, any>
+         ? TInput
+         : T extends ProcedureBuilderWithInput<
++            any,
++            any,
++            infer TInput,
++            any,
++            any,
++            any
++          >
++          ? TInput
++          : T extends ProcedureBuilderWithOutput<
+               any,
+               any,
+               infer TInput,
+@@ -287,8 +296,8 @@ export type InferBuilderInputSchema<T> =
+               any,
+               any
+             >
+-          ? TInput
+-          : T extends ProcedureBuilderWithOutput<
++            ? TInput
++            : T extends ProcedureBuilderWithInputOutput<
+                 any,
+                 any,
+                 infer TInput,
+@@ -296,15 +305,6 @@ export type InferBuilderInputSchema<T> =
+                 any,
+                 any
+               >
+-            ? TInput
+-            : T extends ProcedureBuilderWithInputOutput<
+-                  any,
+-                  any,
+-                  infer TInput,
+-                  any,
+-                  any,
+-                  any
+-                >
+               ? TInput
+               : Schema<unknown, unknown>;
+ 
+@@ -319,6 +319,15 @@ export type InferBuilderOutputSchema<T> =
+       : T extends ProcedureBuilder<any, any, any, infer TOutput, any, any>
+         ? TOutput
+         : T extends ProcedureBuilderWithInput<
++            any,
++            any,
++            any,
++            infer TOutput,
++            any,
++            any
++          >
++          ? TOutput
++          : T extends ProcedureBuilderWithOutput<
+               any,
+               any,
+               any,
+@@ -326,8 +335,8 @@ export type InferBuilderOutputSchema<T> =
+               any,
+               any
+             >
+-          ? TOutput
+-          : T extends ProcedureBuilderWithOutput<
++            ? TOutput
++            : T extends ProcedureBuilderWithInputOutput<
+                 any,
+                 any,
+                 any,
+@@ -335,15 +344,6 @@ export type InferBuilderOutputSchema<T> =
+                 any,
+                 any
+               >
+-            ? TOutput
+-            : T extends ProcedureBuilderWithInputOutput<
+-                  any,
+-                  any,
+-                  any,
+-                  infer TOutput,
+-                  any,
+-                  any
+-                >
+               ? TOutput
+               : Schema<unknown, unknown>;
+ 
+@@ -358,6 +358,15 @@ export type InferBuilderErrorMap<T> =
+       : T extends ProcedureBuilder<any, any, any, any, infer TErrorMap, any>
+         ? TErrorMap
+         : T extends ProcedureBuilderWithInput<
++            any,
++            any,
++            any,
++            any,
++            infer TErrorMap,
++            any
++          >
++          ? TErrorMap
++          : T extends ProcedureBuilderWithOutput<
+               any,
+               any,
+               any,
+@@ -365,8 +374,8 @@ export type InferBuilderErrorMap<T> =
+               infer TErrorMap,
+               any
+             >
+-          ? TErrorMap
+-          : T extends ProcedureBuilderWithOutput<
++            ? TErrorMap
++            : T extends ProcedureBuilderWithInputOutput<
+                 any,
+                 any,
+                 any,
+@@ -374,15 +383,6 @@ export type InferBuilderErrorMap<T> =
+                 infer TErrorMap,
+                 any
+               >
+-            ? TErrorMap
+-            : T extends ProcedureBuilderWithInputOutput<
+-                  any,
+-                  any,
+-                  any,
+-                  any,
+-                  infer TErrorMap,
+-                  any
+-                >
+               ? TErrorMap
+               : T extends RouterBuilder<any, any, infer TErrorMap, any>
+                 ? TErrorMap
+@@ -399,6 +399,15 @@ export type InferBuilderMeta<T> =
+       : T extends ProcedureBuilder<any, any, any, any, any, infer TMeta>
+         ? TMeta
+         : T extends ProcedureBuilderWithInput<
++            any,
++            any,
++            any,
++            any,
++            any,
++            infer TMeta
++          >
++          ? TMeta
++          : T extends ProcedureBuilderWithOutput<
+               any,
+               any,
+               any,
+@@ -406,8 +415,8 @@ export type InferBuilderMeta<T> =
+               any,
+               infer TMeta
+             >
+-          ? TMeta
+-          : T extends ProcedureBuilderWithOutput<
++            ? TMeta
++            : T extends ProcedureBuilderWithInputOutput<
+                 any,
+                 any,
+                 any,
+@@ -415,15 +424,6 @@ export type InferBuilderMeta<T> =
+                 any,
+                 infer TMeta
+               >
+-            ? TMeta
+-            : T extends ProcedureBuilderWithInputOutput<
+-                  any,
+-                  any,
+-                  any,
+-                  any,
+-                  any,
+-                  infer TMeta
+-                >
+               ? TMeta
+               : T extends RouterBuilder<any, any, any, infer TMeta>
+                 ? TMeta

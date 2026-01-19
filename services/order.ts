@@ -35,7 +35,7 @@ export class OrderService extends Effect.Service<OrderService>()("OrderService",
         }).pipe(Effect.annotateLogs("service", "OrderService"), Effect.withSpan("OrderService.getOrder")),
       listOrders: () =>
         Effect.gen(function* () {
-          yield* Effect.logInfo("Listing all orders");
+          yield* Effect.logInfo("Listing all orders").pipe(Effect.annotateLogs({count: 3}));
           // Traverse through cache for each order to show nested spans
           const orders: Array<{
             id: string;
@@ -52,8 +52,7 @@ export class OrderService extends Effect.Service<OrderService>()("OrderService",
           }
           return orders;
         }).pipe(
-          Effect.annotateLogs("service", "OrderService"),
-          Effect.annotateLogs({ operation: "list" }),
+          Effect.annotateLogs("app-service", "OrderService"),
           Effect.withSpan("OrderService.listOrders"),
         ),
     };

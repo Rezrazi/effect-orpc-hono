@@ -27,5 +27,8 @@
     "effect-orpc": "^0.0.10",
     "hono": "^4.11.4",
     "zod": "^4.3.5"
+  },
+  "patchedDependencies": {
+    "effect-orpc@0.0.10": "patches/effect-orpc@0.0.10.patch"
   }
 }
